@@ -8,15 +8,14 @@ description: Delegate work to stateful OpenCode sessions as subagents via a zero
 Use `scripts/oc_session.py` (relative to this skill directory) to orchestrate real, stateful OpenCode sessions via OpenCode's shared background service.
 
 ```bash
-# Resolve relative to this skill directory (e.g. ~/.agents/skills/opencode-session/scripts/oc_session.py)
-SCRIPT="<path-to-this-skill>/scripts/oc_session.py"
+SCRIPT="$HOME/.agents/skills/opencode-session/scripts/oc_session.py"
 ```
 
 ## Core Principles
 
 1. **Zero-interruption model policy**:
    - If the user did **not** mention a model, **omit `--model`** so OpenCode uses the user's configured default model. Do not ask.
-   - If the user named a model (even loosely, e.g. "codex", "deepseek", "gpt-5#high"), pass it directly via `--model <query>`. `oc_session.py` resolves unique fuzzy matches automatically.
+   - If the user named a model (even loosely, e.g. "codex", "deepseek", "gpt-6.2#high"), pass it directly via `--model <query>`. `oc_session.py` resolves unique fuzzy matches automatically.
    - Only ask the user to choose if `oc_session.py` exits with `status: "ambiguous_model"` (show the returned `candidates`) or if the user explicitly asks to pick a model (run `models [--q <filter>]`).
 2. **Clean directory & title hygiene**:
    - Always pass `--dir <project_root>` (absolute path) and a clear, human-readable `--title` (e.g. `"[sub] 排查登录超时"`).
@@ -41,7 +40,7 @@ python "$SCRIPT" start --title "[sub] 调研认证模块" --dir "/path/to/repo" 
 python "$SCRIPT" start --title "[sub] 修复单元测试" --dir "/path/to/repo" --wait "修复 tests/test_pay.py 中的失败用例"
 
 # Start with a specific or fuzzy model (optional #variant for reasoning effort)
-python "$SCRIPT" start --title "[sub] 代码审查" --dir "/path/to/repo" --model "openai/gpt-5#high" "审查最近的提交"
+python "$SCRIPT" start --title "[sub] 代码审查" --dir "/path/to/repo" --model "gpt-6.2-sol#high" "审查最近的提交"
 
 # Long / multiline prompts: pass via --prompt-file or stdin ("-")
 python "$SCRIPT" start --title "[sub] 重构方案" --dir "/path/to/repo" --prompt-file prompt.txt
@@ -53,10 +52,10 @@ Run `wait` in a **background shell** so you can keep working and get woken up au
 
 ```bash
 # Wake up when the first session finishes (default)
-python "$SCRIPT" wait ses_aaa ses_bbb --timeout 600
+python "$SCRIPT" wait ses_aaa ses_bbb --timeout 900
 
 # Wait until all listed sessions finish
-python "$SCRIPT" wait ses_aaa ses_bbb --all --timeout 600
+python "$SCRIPT" wait ses_aaa ses_bbb --all --timeout 900
 ```
 
 `wait` returns compact JSON containing only the latest turn's assistant `response`, `outcome`, and `diff` file summary—keeping your context clean.
@@ -68,7 +67,7 @@ python "$SCRIPT" wait ses_aaa ses_bbb --all --timeout 600
 python "$SCRIPT" send ses_aaa "补充边界条件测试" --wait
 
 # Switch model mid-session (e.g. fast exploration -> strong implementation)
-python "$SCRIPT" send ses_aaa --model "claude-sonnet#max" "基于上面的分析直接完成重构" --wait
+python "$SCRIPT" send ses_aaa --model "gpt-6.2-astra#max" "基于上面的分析直接完成重构" --wait
 
 # Interrupt a running turn and redirect it
 python "$SCRIPT" send ses_aaa --interrupt "先停一下，不要改数据库 schema，只改服务层"
@@ -85,7 +84,7 @@ python "$SCRIPT" inspect ses_aaa --diff --full
 python "$SCRIPT" list --dir "/path/to/repo" --limit 10
 
 # List enabled models (optionally filtered)
-python "$SCRIPT" models --q deepseek
+python "$SCRIPT" models --q gpt-6
 
 # Interrupt or delete a session
 python "$SCRIPT" abort ses_aaa

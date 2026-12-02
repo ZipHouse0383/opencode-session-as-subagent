@@ -619,12 +619,84 @@ def cmd_wait(args: argparse.Namespace) -> None:
     _emit(result)
 
 
+def _max_time_ms(t: Any) -> int:
+    if not isinstance(t, dict):
+        return 0
+    best = 0
+    for v in t.values():
+        if isinstance(v, (int, float)) and v > best:
+            best = int(v)
+    return best
+
+
+def _summarize_tool_part(part: dict[str, Any], now_s: float) -> dict[str, Any]:
+    state = part.get("state") if isinstance(part.get("state"), dict) else {}
+    inp = state.get("input") if isinstance(state.get("input"), dict) else {}
+    target = None
+    for key in ("command", "filePath", "file_path", "path", "pattern", "query", "url", "description", "prompt"):
+        val = inp.get(key)
+        if isinstance(val, str) and val.strip():
+            target = val.strip().replace("\r\n", " ").replace("\n", " ")
+            break
+    if target is None and inp:
+        try:
+            target = json.dumps(inp, ensure_ascii=False)
+        except Exception:
+            target = str(inp)
+    if target and len(target) > 120:
+        target = target[:117] + "..."
+
+    ts_ms = _max_time_ms(part.get("time"))
+    entry: dict[str, Any] = {
+        "name": part.get("name") or "unknown",
+        "status": state.get("status") or "unknown",
+    }
+    if target:
+        entry["target"] = target
+    if ts_ms > 0:
+        entry["age_sec"] = round(max(0.0, now_s - ts_ms / 1000.0), 1)
+    return entry
+
+
 def cmd_inspect(args: argparse.Namespace) -> None:
     ensure_service()
+    now_s = time.time()
     sraw = api_call("session.get", params={"sessionID": args.session_id}, timeout=20)
     sdata = (sraw or {}).get("data", {})
     state, _, _ = _session_state(sdata)
-    model_obj = sdata.get("model") or {}
+
+    mraw = api_call("session.message.list", params={"sessionID": args.session_id}, timeout=30)
+    messages = (mraw or {}).get("data", []) if isinstance(mraw, dict) else []
+
+    last_ts_ms = _max_time_ms(sdata.get("time"))
+    fallback_model = None
+    tool_calls_newest_first: list[dict[str, Any]] = []
+    turns: list[dict[str, Any]] = []
+
+    for msg in messages:
+        last_ts_ms = max(last_ts_ms, _max_time_ms(msg.get("time")))
+        mtype = msg.get("type")
+        if mtype == "user":
+            if args.tail > 0 and len(turns) < args.tail:
+                turns.append({"role": "user", "text": (msg.get("text") or "").strip()})
+        elif mtype == "assistant":
+            if fallback_model is None and isinstance(msg.get("model"), dict):
+                fallback_model = msg.get("model")
+            content = msg.get("content")
+            if isinstance(content, list):
+                # Parts inside one assistant message are chronological; iterate reversed for newest-first
+                for part in reversed(content):
+                    if not isinstance(part, dict):
+                        continue
+                    last_ts_ms = max(last_ts_ms, _max_time_ms(part.get("time")))
+                    if part.get("type") == "tool":
+                        tool_calls_newest_first.append(_summarize_tool_part(part, now_s))
+            if args.tail > 0 and len(turns) < args.tail:
+                txt = _extract_assistant_text(msg)
+                if txt:
+                    turns.append({"role": "assistant", "text": txt})
+
+    model_obj = sdata.get("model") or fallback_model or {}
     model_str = (
         f"{model_obj.get('providerID')}/{model_obj.get('id')}"
         if model_obj.get("providerID") and model_obj.get("id")
@@ -632,6 +704,8 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     )
     if model_str and model_obj.get("variant"):
         model_str += f"#{model_obj['variant']}"
+
+    recent_tools = list(reversed(tool_calls_newest_first[: max(0, args.tools)]))
 
     out: dict[str, Any] = {
         "session_id": args.session_id,
@@ -641,22 +715,14 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         "outcome": sdata.get("outcome"),
         "model": model_str,
         "agent": sdata.get("agent"),
+        "last_activity_age_sec": round(max(0.0, now_s - last_ts_ms / 1000.0), 1) if last_ts_ms > 0 else None,
+        "total_messages": len(messages),
+        "total_tool_calls": len(tool_calls_newest_first),
+        "last_tool": tool_calls_newest_first[0] if tool_calls_newest_first else None,
+        "recent_tools": recent_tools,
     }
 
     if args.tail > 0:
-        mraw = api_call("session.message.list", params={"sessionID": args.session_id}, timeout=30)
-        messages = (mraw or {}).get("data", []) if isinstance(mraw, dict) else []
-        turns: list[dict[str, Any]] = []
-        for msg in messages:
-            mtype = msg.get("type")
-            if mtype == "user":
-                turns.append({"role": "user", "text": (msg.get("text") or "").strip()})
-            elif mtype == "assistant":
-                txt = _extract_assistant_text(msg)
-                if txt:
-                    turns.append({"role": "assistant", "text": txt})
-            if len(turns) >= args.tail:
-                break
         turns.reverse()
         out["messages"] = turns
 
@@ -758,9 +824,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_wait.set_defaults(func=cmd_wait)
 
-    p_inspect = sub.add_parser("inspect", help="Inspect session state, recent messages, and code diff.")
+    p_inspect = sub.add_parser("inspect", help="Inspect session state, activity heartbeat, recent tools, messages, and code diff.")
     p_inspect.add_argument("session_id", help="Target session ID.")
-    p_inspect.add_argument("--tail", type=int, default=4, help="Number of recent messages to include (default 4).")
+    p_inspect.add_argument("--tail", type=int, default=4, help="Number of recent text messages to include (default 4).")
+    p_inspect.add_argument("--tools", type=int, default=5, help="Number of recent tool calls to include (default 5).")
     p_inspect.add_argument("--diff", action="store_true", help="Include diff summary.")
     p_inspect.add_argument("--full", action="store_true", help="Include full patch content with --diff.")
     p_inspect.set_defaults(func=cmd_inspect)

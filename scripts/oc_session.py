@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,12 +19,64 @@ import time
 from pathlib import Path
 from typing import Any
 
+_OPENCODE_CMD_CACHE: list[str] | None = None
 
-def _find_opencode() -> str:
+
+def _resolve_windows_cmd_shim(cmd_path: str) -> list[str] | None:
+    """Resolve an npm/bun/scoop .cmd/.bat shim to its underlying native binary or node script.
+
+    Running a .CMD via subprocess.run forces cmd.exe parsing, which mangles `< > & | ^ %VAR%`
+    and caps command lines at 8191 chars. Resolving the real executable bypasses cmd.exe entirely.
+    """
+    try:
+        text = Path(cmd_path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+    dp0 = str(Path(cmd_path).resolve().parent) + os.sep
+    expanded = re.sub(r"%~?dp0%", dp0.replace("\\", "\\\\"), text, flags=re.IGNORECASE)
+    expanded = re.sub(r"%~dp0", dp0.replace("\\", "\\\\"), expanded, flags=re.IGNORECASE)
+
+    # 1. Direct native .exe target (e.g. "%dp0%\node_modules\@opencode\cli\bin\opencode.exe" %*)
+    for m in re.finditer(r'"([^"]+\.exe)"', expanded, flags=re.IGNORECASE):
+        candidate = os.path.normpath(m.group(1))
+        if Path(candidate).is_file() and Path(candidate).name.lower() != "cmd.exe":
+            return [candidate]
+
+    # 2. Node JS shim target (e.g. "%_prog%" "%dp0%\node_modules\...\cli.js" %*)
+    for m in re.finditer(r'"([^"]+\.(?:c|m)?js)"', expanded, flags=re.IGNORECASE):
+        script = os.path.normpath(m.group(1))
+        if Path(script).is_file():
+            node = shutil.which("node.exe") or shutil.which("node")
+            if node:
+                return [node, script]
+
+    return None
+
+
+def _find_opencode() -> list[str]:
+    global _OPENCODE_CMD_CACHE
+    if _OPENCODE_CMD_CACHE is not None:
+        return _OPENCODE_CMD_CACHE
+
+    if os.name == "nt":
+        native = shutil.which("opencode.exe")
+        if native:
+            _OPENCODE_CMD_CACHE = [native]
+            return _OPENCODE_CMD_CACHE
+
     exe = shutil.which("opencode")
     if not exe:
         _fail("opencode_not_found", "Could not find `opencode` in PATH.")
-    return exe
+
+    if os.name == "nt" and exe.lower().endswith((".cmd", ".bat")):
+        resolved = _resolve_windows_cmd_shim(exe)
+        if resolved:
+            _OPENCODE_CMD_CACHE = resolved
+            return _OPENCODE_CMD_CACHE
+
+    _OPENCODE_CMD_CACHE = [exe]
+    return _OPENCODE_CMD_CACHE
 
 
 def _fail(code: str, message: str, extra: dict[str, Any] | None = None, exit_code: int = 1) -> None:
@@ -41,9 +94,9 @@ def _emit(data: Any) -> None:
 
 
 def _run_oc(args: list[str], timeout: int = 60) -> subprocess.CompletedProcess[str]:
-    exe = _find_opencode()
+    cmd = [*_find_opencode(), *args]
     return subprocess.run(
-        [exe, *args],
+        cmd,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -487,7 +540,15 @@ def cmd_start(args: argparse.Namespace) -> None:
     if model_obj:
         prompt_body["model"] = model_obj
 
-    api_call("session.prompt", params={"sessionID": sid}, body=prompt_body, timeout=60)
+    try:
+        api_call("session.prompt", params={"sessionID": sid}, body=prompt_body, timeout=60)
+    except Exception:
+        # Roll back the empty session so failed starts never leave orphan sessions in OpenCode UI
+        try:
+            api_call("session.remove", params={"sessionID": sid}, timeout=15)
+        except Exception:
+            pass
+        raise
 
     if args.wait:
         result = wait_for_sessions([sid], timeout=args.timeout, min_idle_after={sid: 1})

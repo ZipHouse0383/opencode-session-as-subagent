@@ -315,28 +315,77 @@ def _latest_user_message_id(session_id: str) -> str | None:
     return None
 
 
+def _extract_error(msg: dict[str, Any]) -> dict[str, Any] | None:
+    err = msg.get("error")
+    finish = msg.get("finish")
+    if not err and finish != "error":
+        return None
+    out: dict[str, Any] = {}
+    if msg.get("id"):
+        out["message_id"] = msg["id"]
+    if isinstance(err, dict):
+        for key in ("type", "code", "message"):
+            if err.get(key):
+                out[key] = err[key]
+    elif isinstance(err, str) and err.strip():
+        out["message"] = err.strip()
+    if finish:
+        out["finish"] = finish
+    if msg.get("retry"):
+        out["retry"] = msg["retry"]
+    ts_ms = _max_time_ms(msg.get("time"))
+    if ts_ms > 0:
+        out["at_ms"] = ts_ms
+    return out
+
+
+def _extract_prompt_tokens(msg: dict[str, Any]) -> int | None:
+    tokens = msg.get("tokens")
+    if not isinstance(tokens, dict):
+        return None
+    inp = int(tokens.get("input") or 0)
+    cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+    cache_read = int(cache.get("read") or 0)
+    total = inp + cache_read
+    return total if total > 0 else None
+
+
 def extract_latest_turn(
     session_id: str,
     baseline_user_id: str | None = None,
     max_chars: int = 12000,
 ) -> dict[str, Any]:
-    """Extract the latest turn's assistant text, outcome, model, and any user interventions."""
+    """Extract the latest turn's assistant text, outcome, error, model, and user interventions."""
     raw = api_call("session.message.list", params={"sessionID": session_id}, timeout=30)
     messages = (raw or {}).get("data", []) if isinstance(raw, dict) else []
     # OpenCode v2 returns newest-first
     last_message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
     outcome = None
+    last_error: dict[str, Any] | None = None
+    last_prompt_tokens: int | None = None
     model_obj = None
     assistant_texts: list[str] = []
     seen_latest_user = False
+    seen_any_assistant = False
     interventions: list[str] = []
 
     for msg in messages:
         mtype = msg.get("type")
-        if mtype == "idle" and outcome is None:
-            outcome = msg.get("outcome")
-            continue
+        if mtype == "assistant" and last_prompt_tokens is None:
+            last_prompt_tokens = _extract_prompt_tokens(msg)
+
         if not seen_latest_user:
+            if mtype == "idle":
+                idle_outcome = msg.get("outcome")
+                idle_err = _extract_error(msg)
+                if idle_err and last_error is None:
+                    last_error = idle_err
+                # If multiple idle events land within ms (e.g. failed then succeeded), never mask failed
+                if idle_outcome == "failed" or idle_err:
+                    outcome = "failed"
+                elif outcome is None and idle_outcome:
+                    outcome = idle_outcome
+                continue
             if mtype == "user":
                 seen_latest_user = True
                 if baseline_user_id and msg.get("id") != baseline_user_id:
@@ -344,23 +393,34 @@ def extract_latest_turn(
                     if txt:
                         interventions.append(txt)
                 else:
-                    break
+                    if last_prompt_tokens is not None:
+                        break
                 continue
             if mtype == "assistant":
                 if model_obj is None and isinstance(msg.get("model"), dict):
                     model_obj = msg.get("model")
+                err = _extract_error(msg)
+                # Only treat error on the newest assistant message of this turn as turn failure
+                if not seen_any_assistant and err:
+                    if last_error is None:
+                        last_error = err
+                    outcome = "failed"
+                seen_any_assistant = True
                 txt = _extract_assistant_text(msg)
                 if txt:
                     assistant_texts.append(txt)
         else:
-            if not baseline_user_id:
-                break
-            if mtype == "user":
+            if mtype == "user" and baseline_user_id:
                 if msg.get("id") == baseline_user_id:
-                    break
+                    baseline_user_id = None
+                    if last_prompt_tokens is not None:
+                        break
+                    continue
                 txt = (msg.get("text") or "").strip()
                 if txt:
                     interventions.append(txt)
+            elif not baseline_user_id and last_prompt_tokens is not None:
+                break
 
     assistant_texts.reverse()
     interventions.reverse()
@@ -372,6 +432,8 @@ def extract_latest_turn(
 
     return {
         "outcome": outcome,
+        "last_error": last_error,
+        "last_prompt_tokens": last_prompt_tokens,
         "model": model_obj,
         "last_message_id": last_message_id,
         "response": summary,
@@ -445,7 +507,7 @@ def _build_heartbeat(session_id: str) -> dict[str, Any]:
         "session_id": session_id,
         "state": state,
         "last_activity_age_sec": round(max(0.0, now_s - last_ts_ms / 1000.0), 1) if last_ts_ms > 0 else None,
-        "total_messages": len(messages),
+        "returned_messages": len(messages),
         "total_tool_calls": tool_count,
         "last_tool": last_tool,
     }
@@ -457,7 +519,7 @@ def wait_for_sessions(
     wait_all: bool = False,
     min_idle_after: dict[str, int] | None = None,
     return_on_interrupt: bool = False,
-    poll_interval: float = 1.5,
+    poll_interval: float = 3.0,
 ) -> dict[str, Any]:
     """Poll sessions until any (or all) complete, auto-approving permissions along the way.
 
@@ -491,7 +553,11 @@ def wait_for_sessions(
 
             if state == "idle" and (prev_idle == 0 or idle > prev_idle):
                 turn = extract_latest_turn(sid, baseline_user_id=baseline_user_ids.get(sid))
-                outcome = turn["outcome"] or sdata.get("outcome")
+                outcomes = {o for o in (turn["outcome"], sdata.get("outcome")) if o}
+                if "failed" in outcomes or turn.get("last_error"):
+                    outcome = "failed"
+                else:
+                    outcome = turn["outcome"] or sdata.get("outcome")
 
                 # User interrupted the run to steer it: stay silent and wait for the steered turn
                 if outcome in INTERRUPTED_OUTCOMES and not return_on_interrupt:
@@ -521,6 +587,10 @@ def wait_for_sessions(
                     "diff": diff,
                     "auto_approved_permissions": len(approved_total[sid]),
                 }
+                if turn.get("last_error"):
+                    entry["last_error"] = turn["last_error"]
+                if outcome == "failed" and turn.get("last_prompt_tokens") is not None:
+                    entry["last_prompt_tokens"] = turn["last_prompt_tokens"]
                 if turn["user_interventions"]:
                     entry["user_interventions"] = turn["user_interventions"]
                 finished[sid] = entry
@@ -709,6 +779,8 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
     mraw = api_call("session.message.list", params={"sessionID": args.session_id}, timeout=30)
     messages = (mraw or {}).get("data", []) if isinstance(mraw, dict) else []
+    cursor = (mraw or {}).get("cursor") if isinstance(mraw, dict) else None
+    has_more_messages = bool(isinstance(cursor, dict) and cursor.get("next"))
     last_message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
 
     last_ts_ms = _max_time_ms(sdata.get("time"))
@@ -718,8 +790,16 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     since_id = args.since
     since_found = False
     new_message_count = 0
+    last_error: dict[str, Any] | None = None
+    last_prompt_tokens: int | None = None
+    in_latest_turn = True
+    seen_assistant_in_latest_turn = False
+    latest_turn_failed = False
 
     for msg in messages:
+        if msg.get("type") == "assistant" and last_prompt_tokens is None:
+            last_prompt_tokens = _extract_prompt_tokens(msg)
+
         if since_id and msg.get("id") == since_id:
             since_found = True
             break
@@ -728,12 +808,28 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
         last_ts_ms = max(last_ts_ms, _max_time_ms(msg.get("time")))
         mtype = msg.get("type")
-        if mtype == "user":
+        if mtype == "idle":
+            if in_latest_turn:
+                idle_err = _extract_error(msg)
+                if idle_err and last_error is None:
+                    last_error = idle_err
+                if msg.get("outcome") == "failed" or idle_err:
+                    latest_turn_failed = True
+        elif mtype == "user":
+            in_latest_turn = False
             if since_id or (args.tail > 0 and len(turns) < args.tail):
                 turns.append({"role": "user", "text": (msg.get("text") or "").strip()})
         elif mtype == "assistant":
             if fallback_model is None and isinstance(msg.get("model"), dict):
                 fallback_model = msg.get("model")
+            err = _extract_error(msg)
+            if in_latest_turn and not seen_assistant_in_latest_turn and err:
+                if last_error is None:
+                    last_error = err
+                latest_turn_failed = True
+            if in_latest_turn:
+                seen_assistant_in_latest_turn = True
+
             content = msg.get("content")
             if isinstance(content, list):
                 # Parts inside one assistant message are chronological; iterate reversed for newest-first
@@ -746,7 +842,20 @@ def cmd_inspect(args: argparse.Namespace) -> None:
             if since_id or (args.tail > 0 and len(turns) < args.tail):
                 txt = _extract_assistant_text(msg)
                 if txt:
-                    turns.append({"role": "assistant", "text": txt})
+                    entry_msg: dict[str, Any] = {"role": "assistant", "text": txt}
+                    if err:
+                        entry_msg["error"] = err
+                    turns.append(entry_msg)
+                elif err:
+                    turns.append({"role": "assistant", "error": err})
+
+    # If --since broke out before finding a successful assistant message with tokens, scan the rest for context size
+    if last_prompt_tokens is None:
+        for msg in messages:
+            if msg.get("type") == "assistant":
+                last_prompt_tokens = _extract_prompt_tokens(msg)
+                if last_prompt_tokens is not None:
+                    break
 
     model_obj = sdata.get("model") or fallback_model or {}
     model_str = (
@@ -757,20 +866,26 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     if model_str and model_obj.get("variant"):
         model_str += f"#{model_obj['variant']}"
 
+    outcome = "failed" if latest_turn_failed else sdata.get("outcome")
+
     out: dict[str, Any] = {
         "session_id": args.session_id,
         "title": sdata.get("title"),
         "dir": (sdata.get("location") or {}).get("directory"),
         "state": state,
-        "outcome": sdata.get("outcome"),
+        "outcome": outcome,
         "model": model_str,
         "agent": sdata.get("agent"),
         "last_message_id": last_message_id,
         "last_activity_age_sec": round(max(0.0, now_s - last_ts_ms / 1000.0), 1) if last_ts_ms > 0 else None,
-        "total_messages": len(messages),
+        "last_prompt_tokens": last_prompt_tokens,
+        "returned_messages": len(messages),
+        "has_more_messages": has_more_messages,
         "total_tool_calls": len(tool_calls_newest_first),
         "last_tool": tool_calls_newest_first[0] if tool_calls_newest_first else None,
     }
+    if last_error:
+        out["last_error"] = last_error
 
     if args.tools > 0:
         out["recent_tools"] = list(reversed(tool_calls_newest_first[: args.tools]))

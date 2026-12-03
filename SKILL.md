@@ -27,6 +27,9 @@ SCRIPT="$HOME/.agents/skills/opencode-session/scripts/oc_session.py"
 5. **Graceful human takeover**:
    - If the user interrupts a running sub-session in OpenCode UI to steer it, `wait` stays silent until the user's steered turn completes—do not retry or interfere.
    - If `wait` returns a `user_interventions` list, the user directly added instructions to the sub-session mid-flight; always respect those updated user instructions and never revert or override them.
+6. **Failure diagnosis (do not guess "context full")**:
+   - When `wait` or `inspect` returns `outcome: "failed"`, check `last_error` and `last_prompt_tokens` before deciding next steps.
+   - If `last_error.type == "provider.transport"` (e.g. `ECONNREFUSED` / `ECONNRESET`), it is a transient network error and the session is still intact—resume the **same** session with `send` rather than spawning a duplicate handoff session.
 
 ## Commands
 

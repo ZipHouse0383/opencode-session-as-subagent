@@ -1,19 +1,25 @@
 # opencode-session-as-subagent
 
-把 [OpenCode](https://opencode.ai) session 当作 subagent，供任意支持 Skill 的 Agent harness（Claude Code、Codex、Antigravity、Cursor 等）调用。
+把 [OpenCode](https://opencode.ai) session 当作 subagent，供 Claude Code、Codex、Antigravity、Cursor 等支持 Skill 的 Agent harness 调用。
 
-**Skill + 单脚本**，无 MCP、无额外常驻进程、纯 Python 标准库零依赖。Skill 名为 `opencode-session`。
+**Skill + 单脚本**，纯 Python 3 标准库零依赖，无 MCP、不另起守护进程（直接复用 `opencode service`），支持 Windows / macOS / Linux。
 
-- [`SKILL.md`](SKILL.md)：给宿主 Agent 的调用规范与编排策略
-- [`scripts/oc_session.py`](scripts/oc_session.py)：纯 Python 3 标准库单文件 CLI，通过 `opencode api` 对接 OpenCode 后台服务
+- [`SKILL.md`](SKILL.md)：宿主 Agent 的使用规范
+- [`scripts/oc_session.py`](scripts/oc_session.py)：封装 `opencode api` 的单文件 CLI
 
 ---
 
-## 为什么用它？
+## 与原生 subagent 的区别
 
-- **跨 Harness 复用 OpenCode**：在任意主 Agent 中直接调度 OpenCode 已配置好的模型、Provider 与工作流，无需额外配置 MCP。
-- **上下文隔离，结果精简**：耗时任务在独立 OpenCode session 中运行，完成后只回传最新一轮回复与文件变更摘要，不污染主 Agent 上下文。
-- **全过程可视化，随时人类接管**：每个 subagent 都是 OpenCode UI 中的真实 session（按项目目录与标题归档），你随时可以点开围观、暂停或直接接管改方向。
+原生 subagent 往往是一次性黑盒调用；这里跑的是 OpenCode 里的**真实持久 session**：
+
+| | 原生 subagent | 本 Skill |
+| :--- | :--- | :--- |
+| **持久化** | 用完即弃 | 保留 `session_id`，可随时 `send` 追问，也能事后用 `--since` 增量同步 |
+| **可见与接管** | 黑盒等结果，只能等或杀 | 按目录和标题归档在 OpenCode UI，随时查看、打断并改方向（结果自动带回 `user_interventions`） |
+| **模型** | 绑定当前工具 | 直接用 OpenCode 里配好的任意 Provider / 模型与 `#variant`，支持中途切模型 |
+| **复用** | 各家独立 | 一套 Skill 跨多个 harness 共用 |
+| **代价** | 内置零依赖 | 需本机装 OpenCode v2 和 Python 3.9+ |
 
 ## 工作流
 
@@ -26,101 +32,64 @@ sequenceDiagram
 
     Host->>OC: start：创建命名 session 并下发任务
     OC-->>Host: 立即返回 session_id
-
     Host->>OC: background shell 运行 wait
-    activate OC
-    Note over Host,OC: 后台轮询状态，期间自动批准权限请求
-
-    opt 随时人类接管
-        User->>OC: 在 OpenCode UI 中查看 / 打断改方向
-        Note over OC,User: wait 保持静默，等待新回合完成
+    Note over Host,OC: 轮询状态，期间自动批准权限请求
+    opt 人类接管
+        User->>OC: 在 OpenCode UI 查看 / 打断改方向
+        Note over OC,User: wait 保持静默，等新回合跑完
     end
-
-    OC-->>Host: 回合结束自动唤醒，返回摘要 JSON (+ user_interventions)
-    deactivate OC
+    OC-->>Host: 完成返回摘要 JSON；超时返回心跳 still_running_status
 ```
 
-## 核心特性
+## 安装
 
-- **有状态多轮协作**：同一 session 内可随时追问、打断纠偏（`send --interrupt`）或中途切换模型。
-- **异步唤醒 & 多任务并行**：将 `wait` 放入 background shell，支持同时监听多个 session（默认任一完成即唤醒，`--all` 等待全部完成）。
-- **零打扰选模型**：不传 `--model` 默认使用 OpenCode 配置的默认模型；传 `--model` 支持模糊匹配及 `#<variant>` 推理强度后缀（如 `codex`、`deepseek`、`openai/gpt-5#high`），匹配有歧义时自动返回候选列表。
-- **自动权限审批**：在 `wait` 轮询期间自动批准待确认的权限请求（`decision: "always"`），避免后台 subagent 卡在交互确认上。
-- **优雅的人类接管**：若用户在 OpenCode UI 中打断运行中的 session 并给出新指令，`wait` 会保持静默直到该回合完成，并在最终结果中附带 `user_interventions` 告知主 Agent 尊重用户的新方向。
+依赖 **OpenCode v2**（已在 v2.4.3 验证，服务未启动时脚本会自动拉起）和 **Python 3.9+**。
 
-## 环境依赖
+```bash
+# 克隆到你的 skills 目录（Claude Code 可放到 ~/.claude/skills/opencode-session）
+git clone https://github.com/ZipHouse0383/opencode-session-as-subagent.git \
+  ~/.agents/skills/opencode-session
+```
 
-- [OpenCode](https://opencode.ai) v2（使用 `opencode service` 后台服务；脚本在未启动时会自动拉起，无需手动维护）
-- Python 3.9+（仅使用标准库，无第三方依赖）
+装好后直接在主 Agent 里自然语言派活即可，例如：“开个 OpenCode subagent 排查 `tests/` 失败用例”或“用 `deepseek` 审查最近提交”。
 
-## 使用方式
+## CLI 用法
 
-### 1. 在宿主 Agent 中用自然语言调用（推荐）
-
-装好 Skill 后，直接向主 Agent 派活即可，例如：
-
-- “开一个 OpenCode subagent 去排查 `tests/` 下失败的单元测试。”
-- “同时开两个 OpenCode subagent，分别调研认证模块和支付模块，都完成后汇总给我。”
-- “用 `deepseek` 在 OpenCode 里审查最近一次提交，有问题直接修。”
-
-### 2. CLI 命令参考
+所有命令均向 stdout 输出紧凑 JSON（错误亦然，`ambiguous_model` 退出码 `2` 并返回候选列表）。
 
 ```bash
 S=~/.agents/skills/opencode-session/scripts/oc_session.py
 
-# 启动 session（默认异步，立即返回 session_id；加 --wait 同步等待）
-python "$S" start --title "[sub] 修复测试" --dir /path/to/repo "修复 tests/ 下失败的用例"
-python "$S" start --title "[sub] 代码审查" --dir /path/to/repo --model "openai/gpt-5#high" --wait "审查最近的提交"
-python "$S" start --title "[sub] 长任务方案" --dir /path/to/repo --prompt-file prompt.txt   # 支持 --prompt-file 或 "-" 从 stdin 读取
+# 启动（默认异步返回 session_id；不传 --model 用默认模型，支持模糊匹配与 #variant）
+python "$S" start --title "[sub] 修复测试" --dir /path/to/repo "修复 tests/ 失败用例"
+python "$S" start --title "[sub] 代码审查" --dir /path/to/repo --model "deepseek#max" --agent build --wait "审查最近提交"
+python "$S" start --title "[sub] 长任务" --dir /path/to/repo --prompt-file prompt.txt   # 或传 "-" 读 stdin
 
-# 等待一个或多个 session 完成（推荐放入 background shell 实现异步唤醒）
-python "$S" wait <session_id_1> <session_id_2> --timeout 600        # 任一完成即返回
-python "$S" wait <session_id_1> <session_id_2> --all --timeout 600  # 全部完成再返回
+# 等待（推荐放 background shell；默认任一完成即返回，超时自动附带心跳 still_running_status）
+python "$S" wait <id1> <id2> --timeout 900                  # --all 等全部；--return-on-interrupt 打断即返回
 
-# 在同一 session 内追问、切换模型或打断纠偏
-python "$S" send <session_id> --model "claude-sonnet" "接着补充边界测试" --wait
-python "$S" send <session_id> --interrupt "先停一下，不要改数据库 schema，只改服务层"
+# 追问、换模型、硬打断
+python "$S" send <id> --model "openai/gpt-6.2-sol#high" "补充边界测试" --wait
+python "$S" send <id> --interrupt "先停一下，只改服务层"
 
-# 查看进度、最近消息与代码 diff
-python "$S" inspect <session_id> --tail 4          # 返回状态、最近消息与 diff 文件摘要
-python "$S" inspect <session_id> --diff --full     # 附带完整 patch 内容
+# 查看状态、增量同步、排查卡点
+python "$S" inspect <id>                                    # 状态、心跳、最近 4 条消息、diff 摘要
+python "$S" inspect <id> --since <last_message_id>          # 增量拉取游标之后的新增对话
+python "$S" inspect <id> --tools 5                          # 怀疑卡住时查看最近 5 次工具调用（不含工具输出）
+python "$S" inspect <id> --diff --full                      # 查看完整 patch
 
-# 列出 session / 可用模型 / 中断 / 删除
-python "$S" list --dir /path/to/repo --limit 10
+# 辅助命令
+python "$S" list --dir /path/to/repo
 python "$S" models --q deepseek
-python "$S" abort <session_id>
-python "$S" delete <session_id>
+python "$S" abort <id>
+python "$S" delete <id>
 ```
 
-### 输出示例
+## 注意事项
 
-所有命令均输出结构化的精简摘要 JSON（格式化缩进，只保留关键字段）。以 `wait` 返回为例：
-
-```json
-{
-  "session_id": "ses_abc123",
-  "status": "idle",
-  "outcome": "completed",
-  "title": "[sub] 修复测试",
-  "dir": "/path/to/repo",
-  "model": "openai/gpt-5#high",
-  "response": "已修复 tests/test_auth.py 中的 token 过期边界问题，全部 42 个用例通过。",
-  "truncated": false,
-  "diff": {
-    "files_changed": 1,
-    "files": [
-      { "path": "src/auth/token.py", "additions": 6, "deletions": 2, "status": "modified" }
-    ]
-  },
-  "auto_approved_permissions": 1,
-  "user_interventions": ["顺便把对应的错误码注释也补上"]
-}
-```
-
-## 安全说明
-
-- 在执行 `wait`（或 `start --wait` / `send --wait`）期间，脚本会自动批准目标 session 的权限请求（`decision: "always"`），仅建议在受信任的项目目录中使用。
-- 脚本不会隐式创建隐藏 git worktree；如需隔离改动，请提前切好分支或显式指定独立目录。
+- **防卡死与防误杀**：`wait` 轮询期间会自动以 `decision: "always"` 批准权限，避免卡在交互确认（仅建议在受信任目录使用）；超时会自动附带心跳（`last_activity_age_sec`、`total_tool_calls`、`last_tool`），一眼区分“正在闷头调工具”还是“真的卡死”，必要时再用 `inspect --tools 5` 看最近工具摘要。
+- **不自动建 worktree**：同 `--dir` 下的多个并发 session 共享同一工作目录，并行写文件会冲突；需要隔离请显式给不同目录或分支。
+- **适用边界**：几秒钟的简单并行搜索直接用宿主原生 subagent 更快；长任务、需要中途围观/接管、或想借用 OpenCode 模型时再用本 Skill。
 
 ## License
 

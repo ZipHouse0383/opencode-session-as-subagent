@@ -376,15 +376,18 @@ def extract_latest_turn(
 
         if not seen_latest_user:
             if mtype == "idle":
-                idle_outcome = msg.get("outcome")
-                idle_err = _extract_error(msg)
-                if idle_err and last_error is None:
-                    last_error = idle_err
-                # If multiple idle events land within ms (e.g. failed then succeeded), never mask failed
-                if idle_outcome == "failed" or idle_err:
-                    outcome = "failed"
-                elif outcome is None and idle_outcome:
-                    outcome = idle_outcome
+                # Only consider trailing idle events after the latest assistant message;
+                # earlier mid-turn retry failures followed by a successful assistant turn do not fail the turn.
+                if not seen_any_assistant:
+                    idle_outcome = msg.get("outcome")
+                    idle_err = _extract_error(msg)
+                    if idle_err and last_error is None:
+                        last_error = idle_err
+                    # If multiple idle events land within ms (e.g. failed then succeeded), never mask failed
+                    if idle_outcome == "failed" or idle_err:
+                        outcome = "failed"
+                    elif outcome is None and idle_outcome:
+                        outcome = idle_outcome
                 continue
             if mtype == "user":
                 seen_latest_user = True
@@ -515,7 +518,7 @@ def _build_heartbeat(session_id: str) -> dict[str, Any]:
 
 def wait_for_sessions(
     session_ids: list[str],
-    timeout: int = 300,
+    timeout: int = 1200,
     wait_all: bool = False,
     min_idle_after: dict[str, int] | None = None,
     return_on_interrupt: bool = False,
@@ -809,7 +812,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         last_ts_ms = max(last_ts_ms, _max_time_ms(msg.get("time")))
         mtype = msg.get("type")
         if mtype == "idle":
-            if in_latest_turn:
+            if in_latest_turn and not seen_assistant_in_latest_turn:
                 idle_err = _extract_error(msg)
                 if idle_err and last_error is None:
                     last_error = idle_err
@@ -973,7 +976,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--model", help="Optional exact or fuzzy model spec (provider/model[#variant]).")
     p_start.add_argument("--agent", help="Optional OpenCode agent name (e.g. build, plan).")
     p_start.add_argument("--wait", action="store_true", help="Wait until the turn finishes.")
-    p_start.add_argument("--timeout", type=int, default=300, help="Wait timeout in seconds (default 300).")
+    p_start.add_argument("--timeout", type=int, default=1200, help="Wait timeout in seconds (default 1200).")
     p_start.set_defaults(func=cmd_start)
 
     p_send = sub.add_parser("send", help="Send a follow-up message (optionally switching model or interrupting).")
@@ -984,13 +987,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--agent", help="Optional agent name.")
     p_send.add_argument("--interrupt", action="store_true", help="Interrupt active turn before sending.")
     p_send.add_argument("--wait", action="store_true", help="Wait until the turn finishes.")
-    p_send.add_argument("--timeout", type=int, default=300, help="Wait timeout in seconds (default 300).")
+    p_send.add_argument("--timeout", type=int, default=1200, help="Wait timeout in seconds (default 1200).")
     p_send.set_defaults(func=cmd_send)
 
     p_wait = sub.add_parser("wait", help="Block until any (or --all) sessions finish; ideal for background shells.")
     p_wait.add_argument("session_ids", nargs="+", help="One or more session IDs.")
     p_wait.add_argument("--all", action="store_true", help="Wait for all listed sessions instead of the first.")
-    p_wait.add_argument("--timeout", type=int, default=300, help="Timeout in seconds (default 300).")
+    p_wait.add_argument("--timeout", type=int, default=1200, help="Timeout in seconds (default 1200).")
     p_wait.add_argument(
         "--return-on-interrupt",
         action="store_true",

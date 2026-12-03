@@ -324,6 +324,7 @@ def extract_latest_turn(
     raw = api_call("session.message.list", params={"sessionID": session_id}, timeout=30)
     messages = (raw or {}).get("data", []) if isinstance(raw, dict) else []
     # OpenCode v2 returns newest-first
+    last_message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
     outcome = None
     model_obj = None
     assistant_texts: list[str] = []
@@ -372,6 +373,7 @@ def extract_latest_turn(
     return {
         "outcome": outcome,
         "model": model_obj,
+        "last_message_id": last_message_id,
         "response": summary,
         "truncated": truncated,
         "user_interventions": interventions,
@@ -476,6 +478,7 @@ def wait_for_sessions(
                     "title": sdata.get("title"),
                     "dir": (sdata.get("location") or {}).get("directory"),
                     "model": model_str,
+                    "last_message_id": turn["last_message_id"],
                     "response": turn["response"],
                     "truncated": turn["truncated"],
                     "diff": diff,
@@ -667,17 +670,27 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
     mraw = api_call("session.message.list", params={"sessionID": args.session_id}, timeout=30)
     messages = (mraw or {}).get("data", []) if isinstance(mraw, dict) else []
+    last_message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
 
     last_ts_ms = _max_time_ms(sdata.get("time"))
     fallback_model = None
     tool_calls_newest_first: list[dict[str, Any]] = []
     turns: list[dict[str, Any]] = []
+    since_id = args.since
+    since_found = False
+    new_message_count = 0
 
     for msg in messages:
+        if since_id and msg.get("id") == since_id:
+            since_found = True
+            break
+        if since_id:
+            new_message_count += 1
+
         last_ts_ms = max(last_ts_ms, _max_time_ms(msg.get("time")))
         mtype = msg.get("type")
         if mtype == "user":
-            if args.tail > 0 and len(turns) < args.tail:
+            if since_id or (args.tail > 0 and len(turns) < args.tail):
                 turns.append({"role": "user", "text": (msg.get("text") or "").strip()})
         elif mtype == "assistant":
             if fallback_model is None and isinstance(msg.get("model"), dict):
@@ -691,7 +704,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
                     last_ts_ms = max(last_ts_ms, _max_time_ms(part.get("time")))
                     if part.get("type") == "tool":
                         tool_calls_newest_first.append(_summarize_tool_part(part, now_s))
-            if args.tail > 0 and len(turns) < args.tail:
+            if since_id or (args.tail > 0 and len(turns) < args.tail):
                 txt = _extract_assistant_text(msg)
                 if txt:
                     turns.append({"role": "assistant", "text": txt})
@@ -715,6 +728,7 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         "outcome": sdata.get("outcome"),
         "model": model_str,
         "agent": sdata.get("agent"),
+        "last_message_id": last_message_id,
         "last_activity_age_sec": round(max(0.0, now_s - last_ts_ms / 1000.0), 1) if last_ts_ms > 0 else None,
         "total_messages": len(messages),
         "total_tool_calls": len(tool_calls_newest_first),
@@ -722,7 +736,13 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         "recent_tools": recent_tools,
     }
 
-    if args.tail > 0:
+    if since_id:
+        out["since"] = since_id
+        out["since_found"] = since_found
+        out["new_messages"] = new_message_count
+        turns.reverse()
+        out["messages"] = turns
+    elif args.tail > 0:
         turns.reverse()
         out["messages"] = turns
 
@@ -827,6 +847,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect = sub.add_parser("inspect", help="Inspect session state, activity heartbeat, recent tools, messages, and code diff.")
     p_inspect.add_argument("session_id", help="Target session ID.")
     p_inspect.add_argument("--tail", type=int, default=4, help="Number of recent text messages to include (default 4).")
+    p_inspect.add_argument("--since", help="Only return messages and tool calls newer than this message ID (incremental sync).")
     p_inspect.add_argument("--tools", type=int, default=5, help="Number of recent tool calls to include (default 5).")
     p_inspect.add_argument("--diff", action="store_true", help="Include diff summary.")
     p_inspect.add_argument("--full", action="store_true", help="Include full patch content with --diff.")

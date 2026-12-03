@@ -80,6 +80,9 @@ python "$SCRIPT" send ses_aaa --interrupt "先停一下，不要改数据库 sch
 python "$SCRIPT" inspect ses_aaa --tail 4
 python "$SCRIPT" inspect ses_aaa --diff --full
 
+# Incremental sync: pull only messages/tools newer than a previous `last_message_id`
+python "$SCRIPT" inspect ses_aaa --since msg_xxx --diff
+
 # List recent sessions (optionally filtered by directory)
 python "$SCRIPT" list --dir "/path/to/repo" --limit 10
 

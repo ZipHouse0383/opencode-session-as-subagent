@@ -58,7 +58,7 @@ python "$SCRIPT" wait ses_aaa ses_bbb --timeout 900
 python "$SCRIPT" wait ses_aaa ses_bbb --all --timeout 900
 ```
 
-`wait` returns compact JSON containing only the latest turn's assistant `response`, `outcome`, and `diff` file summary—keeping your context clean.
+`wait` returns compact JSON containing only the latest turn's assistant `response`, `outcome`, `last_message_id`, and `diff` file summary—keeping your context clean. On timeout, `wait` automatically includes `still_running_status` (liveness heartbeat + `last_tool`) so you can tell immediately whether to keep waiting without an extra `inspect` call.
 
 ### 3. Follow up, steer, or switch model (`send`)
 

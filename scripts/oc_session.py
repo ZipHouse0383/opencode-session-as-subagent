@@ -414,6 +414,43 @@ def _session_state(session_data: dict[str, Any]) -> tuple[str, int, int]:
     return "busy", busy, idle
 
 
+def _build_heartbeat(session_id: str) -> dict[str, Any]:
+    """Build a compact liveness snapshot for a still-running session on wait timeout."""
+    now_s = time.time()
+    try:
+        sraw = api_call("session.get", params={"sessionID": session_id}, timeout=15)
+        sdata = (sraw or {}).get("data", {})
+        state, _, _ = _session_state(sdata)
+        mraw = api_call("session.message.list", params={"sessionID": session_id}, timeout=20)
+        messages = (mraw or {}).get("data", []) if isinstance(mraw, dict) else []
+    except Exception as exc:
+        return {"session_id": session_id, "state": "unknown", "error": str(exc)}
+
+    last_ts_ms = _max_time_ms(sdata.get("time"))
+    tool_count = 0
+    last_tool: dict[str, Any] | None = None
+    for msg in messages:
+        last_ts_ms = max(last_ts_ms, _max_time_ms(msg.get("time")))
+        if msg.get("type") == "assistant" and isinstance(msg.get("content"), list):
+            for part in reversed(msg["content"]):
+                if not isinstance(part, dict):
+                    continue
+                last_ts_ms = max(last_ts_ms, _max_time_ms(part.get("time")))
+                if part.get("type") == "tool":
+                    tool_count += 1
+                    if last_tool is None:
+                        last_tool = _summarize_tool_part(part, now_s)
+
+    return {
+        "session_id": session_id,
+        "state": state,
+        "last_activity_age_sec": round(max(0.0, now_s - last_ts_ms / 1000.0), 1) if last_ts_ms > 0 else None,
+        "total_messages": len(messages),
+        "total_tool_calls": tool_count,
+        "last_tool": last_tool,
+    }
+
+
 def wait_for_sessions(
     session_ids: list[str],
     timeout: int = 300,
@@ -500,10 +537,12 @@ def wait_for_sessions(
             }
 
         if time.time() >= deadline:
+            still_running = [s for s in session_ids if s not in finished]
             return {
                 "status": "timeout",
                 "completed": list(finished.values()),
-                "still_running": [s for s in session_ids if s not in finished],
+                "still_running": still_running,
+                "still_running_status": [_build_heartbeat(s) for s in still_running],
             }
 
         time.sleep(poll_interval)
@@ -718,8 +757,6 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     if model_str and model_obj.get("variant"):
         model_str += f"#{model_obj['variant']}"
 
-    recent_tools = list(reversed(tool_calls_newest_first[: max(0, args.tools)]))
-
     out: dict[str, Any] = {
         "session_id": args.session_id,
         "title": sdata.get("title"),
@@ -733,8 +770,10 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         "total_messages": len(messages),
         "total_tool_calls": len(tool_calls_newest_first),
         "last_tool": tool_calls_newest_first[0] if tool_calls_newest_first else None,
-        "recent_tools": recent_tools,
     }
+
+    if args.tools > 0:
+        out["recent_tools"] = list(reversed(tool_calls_newest_first[: args.tools]))
 
     if since_id:
         out["since"] = since_id
@@ -848,7 +887,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_inspect.add_argument("session_id", help="Target session ID.")
     p_inspect.add_argument("--tail", type=int, default=4, help="Number of recent text messages to include (default 4).")
     p_inspect.add_argument("--since", help="Only return messages and tool calls newer than this message ID (incremental sync).")
-    p_inspect.add_argument("--tools", type=int, default=5, help="Number of recent tool calls to include (default 5).")
+    p_inspect.add_argument("--tools", type=int, default=0, help="Number of recent tool calls to include (default 0; pass e.g. 5 when investigating a hang).")
     p_inspect.add_argument("--diff", action="store_true", help="Include diff summary.")
     p_inspect.add_argument("--full", action="store_true", help="Include full patch content with --diff.")
     p_inspect.set_defaults(func=cmd_inspect)

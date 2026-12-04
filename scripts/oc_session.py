@@ -301,6 +301,43 @@ def _extract_assistant_text(msg: dict[str, Any]) -> str:
 
 
 INTERRUPTED_OUTCOMES = {"interrupted", "aborted", "cancelled"}
+COMPACTION_TERMINAL_STATUSES = {"completed", "failed"}
+RESTORE_MAX_CHARS = 128_000
+
+
+def _list_compactions(session_id: str, limit: int = 50) -> list[dict[str, Any]]:
+    try:
+        raw = api_call(
+            "session.message.list",
+            params={"sessionID": session_id, "type": "compaction", "limit": str(limit)},
+            timeout=20,
+        )
+        items = (raw or {}).get("data", []) if isinstance(raw, dict) else []
+        return [m for m in items if isinstance(m, dict)]
+    except Exception:
+        return []
+
+
+def _latest_terminal_compaction(session_id: str) -> tuple[dict[str, Any] | None, int]:
+    comps = _list_compactions(session_id)
+    terminal = [c for c in comps if c.get("status") in COMPACTION_TERMINAL_STATUSES]
+    if not terminal:
+        return None, 0
+    return terminal[0], len(terminal)
+
+
+def _summarize_compaction(comp: dict[str, Any], count: int) -> dict[str, Any]:
+    out: dict[str, Any] = {
+        "id": comp.get("id"),
+        "count": count,
+        "reason": comp.get("reason"),
+        "status": comp.get("status"),
+    }
+    if comp.get("status") == "failed":
+        err = _extract_error(comp)
+        if err:
+            out["error"] = err
+    return out
 
 
 def _latest_user_message_id(session_id: str) -> str | None:
@@ -398,6 +435,11 @@ def extract_latest_turn(
                 else:
                     if last_prompt_tokens is not None:
                         break
+                continue
+            if mtype == "synthetic" and seen_any_assistant:
+                seen_latest_user = True
+                if not baseline_user_id and last_prompt_tokens is not None:
+                    break
                 continue
             if mtype == "assistant":
                 if model_obj is None and isinstance(msg.get("model"), dict):
@@ -532,11 +574,16 @@ def wait_for_sessions(
     deadline = time.time() + timeout
     min_idle_after = dict(min_idle_after or {})
     baseline_user_ids = {sid: _latest_user_message_id(sid) for sid in session_ids}
+    baseline_compaction_ids: dict[str, str | None] = {}
+    for sid in session_ids:
+        latest_comp, _ = _latest_terminal_compaction(sid)
+        baseline_compaction_ids[sid] = str(latest_comp["id"]) if latest_comp and latest_comp.get("id") else None
     finished: dict[str, dict[str, Any]] = {}
     approved_total: dict[str, list[str]] = {sid: [] for sid in session_ids}
     start_time = time.time()
 
     while True:
+        compacted_this_poll: dict[str, dict[str, Any]] = {}
         for sid in session_ids:
             if sid in finished:
                 continue
@@ -549,6 +596,23 @@ def wait_for_sessions(
             sdata = (raw or {}).get("data", {})
             state, busy, idle = _session_state(sdata)
             prev_idle = min_idle_after.get(sid, 0)
+
+            latest_comp, comp_count = _latest_terminal_compaction(sid)
+            latest_comp_id = str(latest_comp["id"]) if latest_comp and latest_comp.get("id") else None
+            if latest_comp and latest_comp_id != baseline_compaction_ids.get(sid):
+                compacted_this_poll[sid] = {
+                    "status": "compacted",
+                    "session_id": sid,
+                    "state": state,
+                    "title": sdata.get("title"),
+                    "compaction": _summarize_compaction(latest_comp, comp_count),
+                    "hint": (
+                        f"Context compacted. To re-inject pre-compaction messages into the subagent "
+                        f"without polluting your context, run `restore {sid}` "
+                        f"(optional: --user-only, --wait), or call `wait` again to continue without restoring."
+                    ),
+                }
+                continue
 
             # Avoid returning immediately before the server stamps `busy` after prompt submission
             if prev_idle > 0 and idle <= prev_idle and (time.time() - start_time) < 10:
@@ -598,6 +662,18 @@ def wait_for_sessions(
                     entry["user_interventions"] = turn["user_interventions"]
                 finished[sid] = entry
 
+        if compacted_this_poll:
+            if len(session_ids) == 1:
+                return next(iter(compacted_this_poll.values()))
+            return {
+                "status": "compacted",
+                "compacted": list(compacted_this_poll.values()),
+                "completed": list(finished.values()),
+                "still_running": [
+                    s for s in session_ids if s not in finished and s not in compacted_this_poll
+                ],
+            }
+
         if wait_all and len(finished) == len(session_ids):
             return {"status": "completed", "sessions": list(finished.values())}
         if not wait_all and finished:
@@ -643,6 +719,10 @@ def cmd_start(args: argparse.Namespace) -> None:
         "title": args.title,
         "location": {"directory": target_dir},
     }
+    if args.agent:
+        create_body["agent"] = args.agent
+    if model_obj:
+        create_body["model"] = model_obj
     created = api_call("session.create", body=create_body, timeout=30)
     sdata = (created or {}).get("data", {})
     sid = sdata.get("id")
@@ -650,10 +730,6 @@ def cmd_start(args: argparse.Namespace) -> None:
         _fail("create_failed", f"Unexpected session.create response: {created}")
 
     prompt_body: dict[str, Any] = {"text": prompt_text}
-    if args.agent:
-        prompt_body["agent"] = args.agent
-    if model_obj:
-        prompt_body["model"] = model_obj
 
     try:
         api_call("session.prompt", params={"sessionID": sid}, body=prompt_body, timeout=60)
@@ -703,11 +779,12 @@ def cmd_send(args: argparse.Namespace) -> None:
     prev = api_call("session.get", params={"sessionID": args.session_id}, timeout=20)
     prev_idle = int(((prev or {}).get("data", {}).get("time") or {}).get("idle") or 0)
 
-    prompt_body: dict[str, Any] = {"text": prompt_text}
     if args.agent:
-        prompt_body["agent"] = args.agent
+        api_call("session.switchAgent", params={"sessionID": args.session_id}, body={"agent": args.agent}, timeout=20)
     if model_obj:
-        prompt_body["model"] = model_obj
+        api_call("session.switchModel", params={"sessionID": args.session_id}, body={"model": model_obj}, timeout=20)
+
+    prompt_body: dict[str, Any] = {"text": prompt_text}
 
     api_call("session.prompt", params={"sessionID": args.session_id}, body=prompt_body, timeout=60)
 
@@ -890,6 +967,10 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     if last_error:
         out["last_error"] = last_error
 
+    latest_comp, comp_count = _latest_terminal_compaction(args.session_id)
+    if latest_comp and comp_count > 0:
+        out["compaction"] = _summarize_compaction(latest_comp, comp_count)
+
     if args.tools > 0:
         out["recent_tools"] = list(reversed(tool_calls_newest_first[: args.tools]))
 
@@ -943,6 +1024,247 @@ def cmd_list(args: argparse.Namespace) -> None:
             break
 
     _emit({"count": len(sessions), "sessions": sessions})
+
+
+def _extract_pre_compaction_messages(
+    session_id: str,
+    latest_comp_id: str,
+    prev_comp_id: str | None,
+    user_only: bool = False,
+) -> tuple[list[dict[str, str]], bool]:
+    """Fetch initial user prompt + messages between prev_comp_id and latest_comp_id (oldest first).
+
+    Returns (items, multi_compaction_gap).
+    Each item has keys: id, role ('user' | 'assistant'), text, is_initial (optional).
+    """
+    first_user_entry: dict[str, str] | None = None
+    try:
+        first_raw = api_call(
+            "session.message.list",
+            params={"sessionID": session_id, "type": "user", "order": "asc", "limit": "1"},
+            timeout=20,
+        )
+        first_items = (first_raw or {}).get("data", []) if isinstance(first_raw, dict) else []
+        if first_items and isinstance(first_items[0], dict):
+            ftext = (first_items[0].get("text") or "").strip()
+            fid = str(first_items[0].get("id") or "")
+            if ftext and fid:
+                first_user_entry = {"id": fid, "role": "user", "text": ftext}
+    except Exception:
+        pass
+
+    epoch_newest_first: list[dict[str, str]] = []
+    seen_latest_comp = False
+    cursor: str | None = None
+
+    while True:
+        params: dict[str, str] = {"sessionID": session_id, "limit": "100"}
+        if cursor:
+            params["cursor"] = cursor
+        else:
+            params["order"] = "desc"
+        raw = api_call("session.message.list", params=params, timeout=30)
+        batch = (raw or {}).get("data", []) if isinstance(raw, dict) else []
+        if not batch:
+            break
+
+        stop = False
+        for msg in batch:
+            if not isinstance(msg, dict):
+                continue
+            mid = str(msg.get("id") or "")
+            if not seen_latest_comp:
+                if mid == latest_comp_id:
+                    seen_latest_comp = True
+                continue
+            if prev_comp_id and mid == prev_comp_id:
+                stop = True
+                break
+
+            mtype = msg.get("type")
+            if mtype == "user":
+                txt = (msg.get("text") or "").strip()
+                if txt:
+                    epoch_newest_first.append({"id": mid, "role": "user", "text": txt})
+            elif mtype == "assistant" and not user_only:
+                txt = _extract_assistant_text(msg)
+                if txt:
+                    epoch_newest_first.append({"id": mid, "role": "assistant", "text": txt})
+
+        if stop:
+            break
+        nxt = ((raw or {}).get("cursor") or {}).get("next") if isinstance(raw, dict) else None
+        if not nxt:
+            break
+        cursor = str(nxt)
+
+    epoch_chrono = list(reversed(epoch_newest_first))
+    multi_compaction_gap = False
+    if first_user_entry:
+        epoch_ids = {item["id"] for item in epoch_chrono}
+        if first_user_entry["id"] not in epoch_ids:
+            first_user_entry["is_initial"] = "1"
+            epoch_chrono.insert(0, first_user_entry)
+            multi_compaction_gap = True
+
+    return epoch_chrono, multi_compaction_gap
+
+
+def _build_restore_payload(
+    items: list[dict[str, str]],
+    compaction_count: int,
+    multi_compaction_gap: bool,
+    user_only: bool,
+    max_chars: int = RESTORE_MAX_CHARS,
+) -> tuple[str, int, bool, int]:
+    """Format restored messages with explicit context notes under max_chars budget.
+
+    Always preserves the first message (initial task prompt) and keeps the most recent
+    pre-compaction messages within the budget.
+    Returns (payload_text, kept_count, truncated, dropped_count).
+    """
+    if not items:
+        return "", 0, False, 0
+
+    def _fmt(item: dict[str, str], idx: int) -> str:
+        if item.get("is_initial") or (idx == 0 and item["role"] == "user"):
+            label = "[Initial User Prompt]"
+        elif item["role"] == "user":
+            label = "[User]"
+        else:
+            label = "[Assistant]"
+        return f"{label}\n{item['text']}"
+
+    formatted = [_fmt(item, i) for i, item in enumerate(items)]
+    sep = "\n\n---\n\n"
+    header_reserve = 500
+    body_budget = max(1000, max_chars - header_reserve)
+
+    first_block = formatted[0]
+    rest_blocks = formatted[1:]
+    truncated = False
+    dropped = 0
+
+    if len(first_block) > body_budget:
+        first_block = first_block[: body_budget - 32] + "\n...[truncated due to length limit]"
+        kept_blocks = [first_block]
+        dropped = len(rest_blocks)
+        truncated = True
+    else:
+        used = len(first_block)
+        kept_rest_rev: list[str] = []
+        for i, blk in enumerate(reversed(rest_blocks)):
+            needed = len(sep) + len(blk)
+            if used + needed <= body_budget:
+                kept_rest_rev.append(blk)
+                used += needed
+            else:
+                truncated = True
+                dropped = len(rest_blocks) - i
+                break
+        kept_rest = list(reversed(kept_rest_rev))
+        kept_blocks = [first_block, *kept_rest]
+
+    notes = [
+        f"Context recovery notice: This session has undergone {compaction_count} context compaction(s).",
+        (
+            "Below are re-injected pre-compaction user messages only (assistant replies, tool outputs, and reasoning omitted)."
+            if user_only
+            else "Below are re-injected pre-compaction plain-text messages (tool outputs and reasoning omitted)."
+        ),
+    ]
+    if multi_compaction_gap:
+        notes.append(
+            "Because multiple compactions occurred, only the initial task prompt and messages since the previous compaction are included; earlier intermediate turns were omitted."
+        )
+    if truncated:
+        notes.append(
+            f"Excerpt notice: {dropped} earlier message(s) were omitted due to the {max_chars}-char limit; only the initial prompt and the most recent pre-compaction messages are shown."
+        )
+
+    header = "\n".join(notes)
+    payload = f"{header}\n\n{sep.join(kept_blocks)}"
+    return payload, len(kept_blocks), truncated, dropped
+
+
+def cmd_restore(args: argparse.Namespace) -> None:
+    ensure_service()
+    comps = _list_compactions(args.session_id)
+    completed = [c for c in comps if c.get("status") == "completed"]
+    if not completed:
+        _fail(
+            "no_compaction",
+            f"No completed compaction found for session '{args.session_id}'.",
+            {"session_id": args.session_id},
+        )
+
+    latest_comp = completed[0]
+    prev_comp = completed[1] if len(completed) > 1 else None
+    latest_comp_id = str(latest_comp.get("id") or "")
+    prev_comp_id = str(prev_comp.get("id") or "") if prev_comp else None
+    compaction_count = len(completed)
+
+    items, multi_compaction_gap = _extract_pre_compaction_messages(
+        args.session_id,
+        latest_comp_id=latest_comp_id,
+        prev_comp_id=prev_comp_id,
+        user_only=bool(args.user_only),
+    )
+    if not items:
+        _fail(
+            "nothing_to_restore",
+            f"No pre-compaction text messages found before compaction '{latest_comp_id}'.",
+            {"session_id": args.session_id, "compaction_id": latest_comp_id},
+        )
+
+    payload_text, kept_count, truncated, dropped = _build_restore_payload(
+        items,
+        compaction_count=compaction_count,
+        multi_compaction_gap=multi_compaction_gap,
+        user_only=bool(args.user_only),
+        max_chars=RESTORE_MAX_CHARS,
+    )
+
+    prev = api_call("session.get", params={"sessionID": args.session_id}, timeout=20)
+    prev_idle = int(((prev or {}).get("data", {}).get("time") or {}).get("idle") or 0)
+
+    desc = f"[restored] {kept_count} pre-compaction message(s) (compaction #{compaction_count})"
+    if truncated:
+        desc += ", excerpted"
+
+    api_call(
+        "session.synthetic",
+        params={"sessionID": args.session_id},
+        body={
+            "text": payload_text,
+            "description": desc,
+            "delivery": "steer",
+            "resume": True,
+        },
+        timeout=60,
+    )
+
+    if args.wait:
+        result = wait_for_sessions(
+            [args.session_id],
+            timeout=args.timeout,
+            min_idle_after={args.session_id: max(prev_idle, 1)},
+        )
+        _emit(result)
+        return
+
+    out: dict[str, Any] = {
+        "status": "restored",
+        "session_id": args.session_id,
+        "compaction_id": latest_comp_id,
+        "compaction_count": compaction_count,
+        "restored_messages": kept_count,
+        "chars": len(payload_text),
+        "truncated": truncated,
+    }
+    if dropped > 0:
+        out["dropped_messages"] = dropped
+    _emit(out)
 
 
 def cmd_abort(args: argparse.Namespace) -> None:
@@ -1014,6 +1336,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("--dir", help="Filter sessions by working directory.")
     p_list.add_argument("--limit", type=int, default=15, help="Max sessions to return (default 15).")
     p_list.set_defaults(func=cmd_list)
+
+    p_restore = sub.add_parser(
+        "restore",
+        help="Re-inject pre-compaction messages into a compacted session without loading them into the caller's context.",
+    )
+    p_restore.add_argument("session_id", help="Target session ID.")
+    p_restore.add_argument(
+        "--user-only",
+        action="store_true",
+        help="Only restore user messages (omit assistant replies).",
+    )
+    p_restore.add_argument("--wait", action="store_true", help="Wait until the turn finishes after restoring.")
+    p_restore.add_argument("--timeout", type=int, default=1200, help="Wait timeout in seconds (default 1200).")
+    p_restore.set_defaults(func=cmd_restore)
 
     p_abort = sub.add_parser("abort", help="Interrupt a running session.")
     p_abort.add_argument("session_id", help="Target session ID.")
